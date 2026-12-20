@@ -1,4 +1,4 @@
-# Code Map API v2.2
+# Code Map API v2.3
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
@@ -40,7 +40,7 @@ Instead of dumping whole files or running repeated broad `grep` / `find` loops, 
 
 ```mermaid
 flowchart LR
-    Agent["AI Coding Agent"] -->|HTTP GET| API["codemap-api v2.2\n127.0.0.1:7788"]
+    Agent["AI Coding Agent"] -->|HTTP GET| API["codemap-api v2.3\n127.0.0.1:7788"]
     API --> Cache["Thread-Safe RAM Cache\nTTL 120s | Max 32"]
     Cache --> Graph{"graphify-out/graph.json?"}
     Graph -->|Yes| NX["Graph Map + PageRank"]
@@ -128,7 +128,7 @@ Add this to your global AI agent rules so it calls the API before broad searches
 
 ```markdown
 ## Code Map API — Context Mode ULTRA
-- Local server: `http://127.0.0.1:7788` (v2.2, AST+PageRank, gzip, RAM cache).
+- Local server: `http://127.0.0.1:7788` (v2.3, AST+PageRank, gzip, RAM cache).
 - **Mandatory** before `grep`/`find`/multiple `read_file` calls:
   `curl -s "http://127.0.0.1:7788/context?root=<cwd>&q=<term>&budget=1200&mode=ultra"`
 - When file and line are already known, read only the needed range (`<150` lines).
@@ -151,11 +151,14 @@ Add this to your global AI agent rules so it calls the API before broad searches
 
 ## Security & Hardening
 
-- Binds strictly to `127.0.0.1` (not exposed to your LAN/internet).
-- Safe integer parsing (`safe_int`) with clamps on all numeric query parameters.
-- Thread-safe access to shared cache and call counters.
-- Graceful fallback to AST if `graph.json` is corrupted or mid-write.
-- Clean HTTP `400` / `404` responses on missing roots, symbols, or files.
+- Binds strictly to `127.0.0.1` (loopback-only) and allows `GET` requests only (`405` otherwise).
+- **Allowlisted roots (`CODEMAP_ALLOWED_ROOTS`)**: verified with `os.path.realpath()` + `os.path.commonpath()` on every endpoint (`/map`, `/context`, `/refs`, `/query`, `/compact`, `/file`, `/refresh`, `/ui`), blocking `../` traversal and symlink escapes.
+- **Sensitive path denylist**: blocks `.ssh`, `.aws`, `.gnupg`, `.config`, `.git`, `.env*`, `*.pem`, `*.key`, `id_rsa*`, and similar credential files.
+- **Secret redaction**: masks tokens, API keys, passwords, and private key blocks with `[REDACTED]` / `[REDACTED_PRIVATE_KEY]` before returning text responses.
+- **Local token auth**: auto-generates `~/.config/codemap-api/token` (`0600`), verified via `hmac.compare_digest()` (`X-CodeMap-Token` or `Authorization: Bearer`). Override via `CODEMAP_TOKEN` or disable explicitly with `CODEMAP_REQUIRE_AUTH=0`.
+- **Browser & DoS protections**: validates `Host` and `Origin`, rate-limits requests (`CODEMAP_RATE_LIMIT`), bounds concurrency (`CODEMAP_MAX_CONCURRENT = 8`), caps file/graph/line sizes (`MAX_LINE_CHARS = 500`), and removes `cached_roots` from `/health`.
+- **Hardened `/ui`**: sends strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and escapes all interpolated values + JSON (`\u003c`, `\u003e`, `\u0026`).
+- See [SECURITY.md](SECURITY.md) for the vulnerability disclosure policy.
 
 ---
 

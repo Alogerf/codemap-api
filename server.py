@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Lightweight local Code Map API v2.2 (stdlib + networkx PageRank, 127.0.0.1:7788)."""
+"""Lightweight local Code Map API v2.3 (stdlib + networkx PageRank, hardened loopback)."""
 import ast
 import collections
+import fnmatch
 import gzip
+import hmac
+import html
 import json
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -21,9 +25,154 @@ except ImportError:
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("CODEMAP_PORT", "7788"))
 SKIP_DIRS = {
-    ".git", "node_modules", "dist", "build", "__pycache__", ".next",
-    "target", "venv", ".venv", ".cache", "graphify-out", ".gradle", "out",
+    ".git", ".ssh", ".aws", ".gnupg", ".config", ".pki", ".kube", ".docker",
+    ".credentials", "secrets", "node_modules", "dist", "build", "__pycache__",
+    ".next", "target", "venv", ".venv", ".cache", "graphify-out", ".gradle", "out",
 }
+DENY_DIR_NAMES = {
+    ".git", ".ssh", ".aws", ".gnupg", ".config", ".pki", ".kube", ".docker",
+    ".credentials", "secrets",
+}
+DENY_FILE_PATTERNS = (
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx", "*.jks",
+    "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "credentials.json",
+    "secrets.json", "service-account*.json", ".netrc", ".npmrc", ".pypirc",
+    "*.keystore",
+)
+SECRET_RES = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bxox[bpars]-[0-9A-Za-z-]{10,}\b"),
+    re.compile(r"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token)\b(\s*[:=]\s*['\"]?)([^'\"\s,;]{8,})(['\"]?)"),
+)
+MAX_FILE_BYTES = int(os.environ.get("CODEMAP_MAX_FILE_BYTES", str(2 * 1024 * 1024)))
+MAX_GRAPH_BYTES = int(os.environ.get("CODEMAP_MAX_GRAPH_BYTES", str(20 * 1024 * 1024)))
+MAX_GRAPH_NODES = int(os.environ.get("CODEMAP_MAX_GRAPH_NODES", "30000"))
+MAX_GRAPH_LINKS = int(os.environ.get("CODEMAP_MAX_GRAPH_LINKS", "100000"))
+MAX_LINE_CHARS = 500
+MAX_CONCURRENT = max(1, min(64, int(os.environ.get("CODEMAP_MAX_CONCURRENT", "8") or "8")))
+RATE_LIMIT_RPS = max(1, min(200, int(os.environ.get("CODEMAP_RATE_LIMIT", "25") or "25")))
+REQUIRE_AUTH = os.environ.get("CODEMAP_REQUIRE_AUTH", "1") != "0"
+TOKEN_FILE = os.environ.get(
+    "CODEMAP_TOKEN_FILE",
+    os.path.join(os.path.expanduser("~"), ".config", "codemap-api", "token"),
+)
+REQ_SEM = threading.BoundedSemaphore(MAX_CONCURRENT)
+RATE_LOCK = threading.Lock()
+RATE_WINDOW = collections.deque()
+
+
+def load_allowed_roots() -> list:
+    raw = os.environ.get("CODEMAP_ALLOWED_ROOTS", "").strip()
+    if raw:
+        roots = [os.path.realpath(os.path.expanduser(p.strip())) for p in raw.split(os.pathsep) if p.strip()]
+    else:
+        roots = [os.path.realpath(os.getcwd())]
+    return [r for r in dict.fromkeys(roots) if os.path.isdir(r)]
+
+
+def load_or_create_token() -> str:
+    env_tok = os.environ.get("CODEMAP_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    if os.path.isfile(TOKEN_FILE):
+        try:
+            tok = open(TOKEN_FILE, encoding="utf-8").read().strip()
+            if len(tok) >= 16:
+                return tok
+        except OSError:
+            pass
+    tok = secrets.token_urlsafe(32)
+    try:
+        os.makedirs(os.path.dirname(TOKEN_FILE), mode=0o700, exist_ok=True)
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok + "\n")
+    except OSError:
+        pass
+    return tok
+
+
+ALLOWED_ROOTS = load_allowed_roots()
+AUTH_TOKEN = load_or_create_token() if REQUIRE_AUTH else ""
+
+
+def is_within_allowed(real_path: str) -> bool:
+    for base in ALLOWED_ROOTS:
+        try:
+            if os.path.commonpath([real_path, base]) == base:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def is_sensitive_path(real_path: str) -> bool:
+    parts = [p.lower() for p in real_path.replace("\\", "/").split("/") if p]
+    for seg in parts[:-1]:
+        if seg in DENY_DIR_NAMES:
+            return True
+    if not parts:
+        return False
+    base = parts[-1]
+    if base in DENY_DIR_NAMES:
+        return True
+    for pat in DENY_FILE_PATTERNS:
+        if fnmatch.fnmatch(base, pat):
+            return True
+    return False
+
+
+def resolve_allowed_root(raw: str):
+    if not raw or "\x00" in raw:
+        return None
+    real = os.path.realpath(os.path.expanduser(raw))
+    if not os.path.isdir(real):
+        return None
+    if not is_within_allowed(real) or is_sensitive_path(real):
+        return None
+    return real
+
+
+def resolve_allowed_file(raw: str):
+    if not raw or "\x00" in raw:
+        return None
+    real = os.path.realpath(os.path.expanduser(raw))
+    if not os.path.isfile(real):
+        return None
+    if not is_within_allowed(real) or is_sensitive_path(real):
+        return None
+    try:
+        if os.path.getsize(real) > MAX_FILE_BYTES:
+            return None
+    except OSError:
+        return None
+    return real
+
+
+def redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = SECRET_RES[0].sub("[REDACTED_PRIVATE_KEY]", text)
+    for rx in SECRET_RES[1:7]:
+        out = rx.sub("[REDACTED]", out)
+    out = SECRET_RES[7].sub(r"\1\2[REDACTED]\4", out)
+    return out
+
+
+def allow_rate() -> bool:
+    now = time.monotonic()
+    with RATE_LOCK:
+        while RATE_WINDOW and (now - RATE_WINDOW[0]) >= 1.0:
+            RATE_WINDOW.popleft()
+        if len(RATE_WINDOW) >= RATE_LIMIT_RPS:
+            return False
+        RATE_WINDOW.append(now)
+        return True
 CODE_EXTS = {
     ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".kt", ".go", ".rs",
     ".c", ".h", ".cpp", ".cs", ".rb", ".php", ".sh", ".lua", ".sql",
@@ -144,7 +293,12 @@ def load_graph(root: str):
     gp = os.path.join(root, "graphify-out", "graph.json")
     if not os.path.isfile(gp):
         return None
-    mtime = os.path.getmtime(gp)
+    try:
+        if os.path.getsize(gp) > MAX_GRAPH_BYTES:
+            return None
+        mtime = os.path.getmtime(gp)
+    except OSError:
+        return None
     key = (root, "graph")
     with CACHE_LOCK:
         hit = CACHE.get(key)
@@ -155,6 +309,14 @@ def load_graph(root: str):
             data = json.load(f)
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict):
+        return None
+    nodes = data.get("nodes", [])
+    links = data.get("links", data.get("edges", []))
+    if not isinstance(nodes, list) or not isinstance(links, list):
+        return None
+    if len(nodes) > MAX_GRAPH_NODES or len(links) > MAX_GRAPH_LINKS:
+        return None
     with CACHE_LOCK:
         prune_cache(time.time())
         CACHE[key] = (mtime, data)
@@ -163,7 +325,11 @@ def load_graph(root: str):
 
 def extract_file_info(fpath: str, ext: str):
     syms, imps = [], []
+    if is_sensitive_path(fpath):
+        return syms, imps
     try:
+        if os.path.getsize(fpath) > MAX_FILE_BYTES:
+            return syms, imps
         txt = open(fpath, encoding="utf-8", errors="ignore").read(65536)
     except OSError:
         return syms, imps
@@ -210,8 +376,11 @@ def build_repo_index(root: str):
             if ext not in CODE_EXTS:
                 continue
             full = os.path.join(dp, fn)
+            real = os.path.realpath(full)
+            if is_sensitive_path(real) or not is_within_allowed(real):
+                continue
             rel = os.path.relpath(full, root)
-            syms, imps = extract_file_info(full, ext)
+            syms, imps = extract_file_info(real, ext)
             files[rel] = {"syms": syms, "imps": imps, "edges_out": set(), "edges_in": set()}
             stem_to_files[os.path.splitext(fn)[0]].append(rel)
             if len(files) >= 500:
@@ -319,9 +488,14 @@ def find_refs(root: str, sym: str, budget: int, mode: str = "ultra") -> str:
             if ext not in CODE_EXTS:
                 continue
             full = os.path.join(dp, fn)
+            real = os.path.realpath(full)
+            if is_sensitive_path(real) or not is_within_allowed(real):
+                continue
             rel = os.path.relpath(full, root)
             try:
-                with open(full, encoding="utf-8", errors="ignore") as f:
+                if os.path.getsize(real) > MAX_FILE_BYTES:
+                    continue
+                with open(real, encoding="utf-8", errors="ignore") as f:
                     for i, line in enumerate(f, 1):
                         if not pat.search(line):
                             continue
@@ -393,9 +567,14 @@ def query_project(root: str, q: str, budget: int, mode: str = "ultra") -> str:
             if ext not in CODE_EXTS and ext not in {".md", ".json", ".yml", ".yaml", ".toml"}:
                 continue
             full = os.path.join(dp, fn)
+            real = os.path.realpath(full)
+            if is_sensitive_path(real) or not is_within_allowed(real):
+                continue
             rel = os.path.relpath(full, root)
             try:
-                with open(full, encoding="utf-8", errors="ignore") as f:
+                if os.path.getsize(real) > MAX_FILE_BYTES:
+                    continue
+                with open(real, encoding="utf-8", errors="ignore") as f:
                     for i, line in enumerate(f, 1):
                         if ql in line.lower():
                             out.append(f"{rel}:{i}: {tight_line(line, lim)}")
@@ -474,8 +653,8 @@ def build_context_bundle(root: str, q: str, budget: int, mode: str = "ultra") ->
 
 
 def read_slice(path: str, start: int, end: int) -> str:
-    if not os.path.isfile(path):
-        return f"ERROR: file not found: {path}"
+    if not os.path.isfile(path) or is_sensitive_path(path):
+        return "ERROR: file unavailable"
     start = max(1, start)
     end = min(start + 149, max(start, end))
     out = []
@@ -485,8 +664,11 @@ def read_slice(path: str, start: int, end: int) -> str:
                 continue
             if i > end:
                 break
-            out.append(f"{i}:{line.rstrip()}")
-    return "\n".join(out)
+            clean = line.rstrip()
+            if len(clean) > MAX_LINE_CHARS:
+                clean = clean[: MAX_LINE_CHARS - 1] + "…"
+            out.append(f"{i}:{clean}")
+    return redact_secrets("\n".join(out))
 
 
 def render_ui_html(root: str) -> str:
@@ -525,31 +707,36 @@ def render_ui_html(root: str) -> str:
             for tgt in files[rel]["edges_out"]:
                 if tgt in top_set:
                     net_edges.append({"s": rel, "t": tgt})
-    net_json = json.dumps({"nodes": net_nodes, "edges": net_edges}).replace("</", "<\\/")
+    net_json = (
+        json.dumps({"nodes": net_nodes, "edges": net_edges})
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    esc = lambda s: html.escape(str(s), quote=True)
     cards = []
     for rel in ranked[:40]:
         info = files[rel]
         pct = min(100, max(6, int(100 * scores.get(rel, 0.0) / max_s)))
-        syms = " ".join(f'<span class="sym">{n}:{ln}</span>' for n, ln in info["syms"][:10])
-        imps = ", ".join(os.path.basename(x) for x in sorted(info["edges_out"])[:6])
-        used_by = ", ".join(os.path.basename(x) for x in sorted(info["edges_in"])[:6])
+        syms = " ".join(f'<span class="sym">{esc(n)}:{ln}</span>' for n, ln in info["syms"][:10])
+        imps = ", ".join(esc(os.path.basename(x)) for x in sorted(info["edges_out"])[:6])
+        used_by = ", ".join(esc(os.path.basename(x)) for x in sorted(info["edges_in"])[:6])
         meta = []
         if imps:
             meta.append(f"imports: {imps}")
         if used_by:
             meta.append(f"used by: {used_by}")
         cards.append(
-            f'<div class="card"><div class="row"><span class="file">{rel}</span>'
+            f'<div class="card"><div class="row"><span class="file">{esc(rel)}</span>'
             f'<span class="score">{scores.get(rel,0):.3f}</span></div>'
             f'<div class="bar"><div class="fill" style="width:{pct}%"></div></div>'
             f'<div class="syms">{syms or "<span class=muted>no top symbols</span>"}</div>'
             + (f'<div class="meta">{" | ".join(meta)}</div>' if meta else "")
             + "</div>"
         )
-    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     mode_lbl = f"graphify ({len(g.get('nodes',[]))}n/{len(g.get('links',g.get('edges',[])))}e)" if g else f"AST + {'PageRank' if HAS_NX else 'deg'} ({len(files)}f/{len(net_edges)}e)"
     return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<title>Code Map API v2.2 — {esc(os.path.basename(root))}</title>
+<title>Code Map API v2.3 — {esc(os.path.basename(root))}</title>
 <style>
 body{{background:#0d1117;color:#e6edf3;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;padding:18px}}
 h1{{font-size:16px;margin:0 0 10px;color:#58a6ff}}
@@ -574,7 +761,7 @@ button{{background:#238636;border:0;color:#fff;padding:7px 14px;border-radius:6p
 pre{{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;font-size:12px;max-height:260px}}
 h2{{font-size:13px;color:#8b949e;margin:14px 0 6px;text-transform:uppercase;letter-spacing:.5px}}
 </style></head><body>
-<h1>Code Map API v2.1 — Rede / Teia de Conexões</h1>
+<h1>Code Map API v2.3 — Rede / Teia de Conexões</h1>
 <form method="get" action="/ui">
 <input name="root" value="{esc(root)}" placeholder="/caminho/do/projeto"/>
 <button type="submit">Mapear</button>
@@ -667,97 +854,155 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def send_text(self, code: int, body: str, ctype="text/plain; charset=utf-8"):
+    def _valid_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        return host in {
+            f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"[::1]:{PORT}",
+            "127.0.0.1", "localhost", "[::1]",
+        }
+
+    def _valid_origin(self) -> bool:
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if not origin:
+            return True
+        return origin in {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
+
+    def _authorized(self, qs: dict) -> bool:
+        if not REQUIRE_AUTH:
+            return True
+        supplied = (self.headers.get("X-CodeMap-Token") or "").strip()
+        if not supplied:
+            auth = (self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        if not supplied and qs.get("token"):
+            supplied = qs["token"][0].strip()
+        return bool(supplied) and hmac.compare_digest(supplied, AUTH_TOKEN)
+
+    def send_text(self, code: int, body: str, ctype="text/plain; charset=utf-8", extra_headers=None):
+        if ctype.startswith("text/plain"):
+            body = redact_secrets(body)
         data = body.encode("utf-8", errors="replace")
         use_gz = "gzip" in (self.headers.get("Accept-Encoding") or "") and len(data) > 512
         if use_gz:
             data = gzip.compress(data, compresslevel=6)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         if use_gz:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
+    def _reject_method(self):
+        self.send_text(405, "ERROR: method not allowed")
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = _reject_method
+
     def do_GET(self):
+        if not self._valid_host() or not self._valid_origin():
+            return self.send_text(403, "ERROR: forbidden host or origin")
+        if not allow_rate():
+            return self.send_text(429, "ERROR: rate limit exceeded")
+        if not REQ_SEM.acquire(blocking=False):
+            return self.send_text(503, "ERROR: server busy")
+        try:
+            self._handle_get()
+        finally:
+            REQ_SEM.release()
+
+    def _handle_get(self):
         global CALL_COUNT
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         p = u.path
-        if p == "/ui":
-            default_root = os.getcwd()
-            root = os.path.abspath(qs.get("root", [default_root])[0])
-            if not os.path.isdir(root):
-                return self.send_text(404, f"ERROR: root not found: {root}")
-            return self.send_text(200, render_ui_html(root), "text/html; charset=utf-8")
         if p == "/health":
             with CACHE_LOCK:
-                roots = sorted({k[0] for k in CACHE})
                 c_entries = len(CACHE)
             with COUNT_LOCK:
                 calls = CALL_COUNT
             return self.send_text(
                 200,
                 json.dumps({
-                    "ok": True, "version": "2.2", "port": PORT,
+                    "ok": True, "version": "2.3", "port": PORT,
                     "pagerank": HAS_NX, "uptime_s": round(time.time() - START_TS, 1),
                     "calls_since_compact": calls, "compact_every": COMPACT_EVERY,
-                    "cache_entries": c_entries, "cached_roots": roots,
+                    "cache_entries": c_entries, "auth": REQUIRE_AUTH,
                 }),
                 "application/json",
             )
+        if not self._authorized(qs):
+            return self.send_text(401, "ERROR: unauthorized")
+        if p == "/ui":
+            default_root = ALLOWED_ROOTS[0] if ALLOWED_ROOTS else os.getcwd()
+            root = resolve_allowed_root(qs.get("root", [default_root])[0])
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
+            csp = (
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+                "form-action 'self'; frame-ancestors 'none'"
+            )
+            return self.send_text(200, render_ui_html(root), "text/html; charset=utf-8", {"Content-Security-Policy": csp})
         if p == "/map":
-            root = os.path.abspath(qs.get("root", ["."])[0])
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             budget = safe_int(qs.get("budget", ["800"])[0], 800, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
-            if not os.path.isdir(root):
-                return self.send_text(404, f"ERROR: root not found: {root}")
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
             g = load_graph(root)
             body = build_graph_map(root, g, budget, mode) if g is not None else build_ast_map(root, budget, mode)
             return self.send_text(200, maybe_remind_compact(body))
         if p == "/context":
-            root = os.path.abspath(qs.get("root", ["."])[0])
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             q = qs.get("q", [""])[0]
             budget = safe_int(qs.get("budget", ["1200"])[0], 1200, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
-            if not os.path.isdir(root):
-                return self.send_text(404, f"ERROR: root not found: {root}")
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
             return self.send_text(200, maybe_remind_compact(build_context_bundle(root, q, budget, mode)))
         if p == "/refs":
-            root = os.path.abspath(qs.get("root", ["."])[0])
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             sym = qs.get("sym", [""])[0].strip()
             budget = safe_int(qs.get("budget", ["600"])[0], 600, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
-            if not os.path.isdir(root) or not sym:
-                return self.send_text(400, "ERROR: need root and sym")
+            if not root or not sym:
+                return self.send_text(400, "ERROR: need allowed root and sym")
             return self.send_text(200, maybe_remind_compact(find_refs(root, sym, budget, mode)))
         if p == "/query":
-            root = os.path.abspath(qs.get("root", ["."])[0])
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             q = qs.get("q", [""])[0]
             budget = safe_int(qs.get("budget", ["500"])[0], 500, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
-            if not os.path.isdir(root):
-                return self.send_text(404, f"ERROR: root not found: {root}")
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
             return self.send_text(200, maybe_remind_compact(query_project(root, q, budget, mode)))
         if p == "/compact":
             with COUNT_LOCK:
                 CALL_COUNT = 0
-            root = os.path.abspath(qs.get("root", ["."])[0])
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             q = qs.get("q", [""])[0]
             budget = safe_int(qs.get("budget", ["300"])[0], 300, 80, 4000)
-            if not os.path.isdir(root):
-                return self.send_text(404, f"ERROR: root not found: {root}")
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
             return self.send_text(200, compact_summary(root, q, budget))
         if p == "/file":
-            fpath = os.path.abspath(qs.get("path", [""])[0])
-            if not os.path.isfile(fpath):
-                return self.send_text(404, f"ERROR: file not found: {fpath}")
+            fpath = resolve_allowed_file(qs.get("path", [""])[0])
+            if not fpath:
+                return self.send_text(403, "ERROR: file not allowed or not found")
             start = safe_int(qs.get("start", ["1"])[0], 1, 1, 10_000_000)
             end = safe_int(qs.get("end", [str(start + 79)])[0], start + 79, start, start + 149)
             return self.send_text(200, maybe_remind_compact(read_slice(fpath, start, end)))
         if p == "/refresh":
-            root = os.path.abspath(qs.get("root", ["."])[0])
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
             with CACHE_LOCK:
                 for k in [k for k in CACHE if k[0] == root]:
                     del CACHE[k]
@@ -766,15 +1011,14 @@ class Handler(BaseHTTPRequestHandler):
                     ["graphify", "update", root],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
-            return self.send_text(200, json.dumps({"ok": True, "cleared": root}), "application/json")
+            return self.send_text(200, json.dumps({"ok": True, "cleared": os.path.basename(root)}), "application/json")
         return self.send_text(
             404,
-            "Endpoints: /health, /map?root=&budget=&mode=ultra, /context?root=&q=&budget=&mode=ultra, "
-            "/refs?root=&sym=&budget=, /query?root=&q=&budget=, /file?path=&start=&end=, /refresh?root=&graphify=1",
+            "Endpoints: /health, /map, /context, /refs, /query, /compact, /file, /refresh, /ui",
         )
 
 
 if __name__ == "__main__":
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"codemap-api v2.2 listening on http://{HOST}:{PORT} (pagerank={HAS_NX})", flush=True)
+    print(f"codemap-api v2.3 listening on http://{HOST}:{PORT} (pagerank={HAS_NX}, auth={REQUIRE_AUTH}, roots={len(ALLOWED_ROOTS)})", flush=True)
     srv.serve_forever()
