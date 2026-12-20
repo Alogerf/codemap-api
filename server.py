@@ -43,7 +43,7 @@ CACHE_LOCK = threading.Lock()
 COUNT_LOCK = threading.Lock()
 START_TS = time.time()
 CALL_COUNT = 0
-COMPACT_EVERY = 12
+COMPACT_EVERY = 8
 
 
 def safe_int(raw: str, default: int, lo: int, hi: int) -> int:
@@ -717,7 +717,7 @@ class Handler(BaseHTTPRequestHandler):
                     del CACHE[k]
             if qs.get("graphify", ["0"])[0] == "1":
                 subprocess.Popen(
-                    ["graphify", "update", root, "--no-viz"],
+                    ["graphify", "update", root],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
             return self.send_text(200, json.dumps({"ok": True, "cleared": root}), "application/json")

@@ -18,7 +18,7 @@ Instead of dumping whole files or running repeated broad `grep` / `find` loops, 
 | Repeated `find` / `grep` + full-file reads | Single budget-capped `/context` call |
 | Flat directory listing with equal weight | **PageRank** ranking (using NetworkX when installed) |
 | High prompt bloat & fast weekly quota burn | Bounded responses (`budget` clamped to `80..8000`) |
-| No compaction reminder | Built-in `/compact` reminder every 12 calls |
+| No compaction reminder | Built-in `/compact` reminder every 8 calls |
 
 ---
 
@@ -30,7 +30,7 @@ Instead of dumping whole files or running repeated broad `grep` / `find` loops, 
 - **Strict Token Budgets** — Every endpoint accepts `budget` (clamped safely via `safe_int()` to prevent HTTP 500s).
 - **Bounded Thread-Safe RAM Cache** — `threading.Lock` around cache and call counter, `120s` TTL, and `MAX_CACHE_ENTRIES = 32` to keep memory usage tiny.
 - **Slice-Safe File Reader (`/file`)** — Returns at most 150 lines per request and clean HTTP `404` when a file does not exist.
-- **Auto-Compaction Nudges** — Appends `[REMINDER: ... /compact]` every 12 API calls; calling `/compact` resets the counter to `0`.
+- **Auto-Compaction Nudges** — Appends `[REMINDER: ... /compact]` every 8 API calls; calling `/compact` resets the counter to `0`.
 - **Optional Watchdog (`guard.py`)** — `systemd --user` timer every 5 minutes keeps `codemap-api.service` and required plugins active.
 - **Zero External Required Dependencies** — Runs on pure Python 3 stdlib (`http.server`, `re`, `json`, `threading`, `gzip`).
 
@@ -145,7 +145,7 @@ Add this to your global AI agent rules so it calls the API before broad searches
 | `PORT` | `7788` | Override via `CODEMAP_PORT` env var |
 | `CACHE_TTL` | `120.0` | Seconds before cached index expires |
 | `MAX_CACHE_ENTRIES` | `32` | Upper bound on in-memory cache entries |
-| `COMPACT_EVERY` | `12` | Calls before emitting `/compact` reminder |
+| `COMPACT_EVERY` | `8` | Calls before emitting `/compact` reminder |
 
 ---
 
