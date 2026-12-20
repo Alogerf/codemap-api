@@ -159,6 +159,13 @@ Add this to your global AI agent rules so it calls the API before broad searches
 
 ---
 
+## AI & LLM Discovery
+
+- [`llms.txt`](llms.txt) — Concise machine-readable index following the `llmstxt.org` format.
+- [`llms-full.txt`](llms-full.txt) — Single-file full reference for AI agents, search crawlers, and RAG pipelines.
+
+---
+
 ## License
 
 [MIT](LICENSE) © 2026 Alogerf

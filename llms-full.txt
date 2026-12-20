@@ -1,0 +1,118 @@
+# Code Map API v2.1 — Full LLM Reference
+
+Repository: https://github.com/Alogerf/codemap-api
+License: MIT (2026 Alogerf)
+Standard Index: https://raw.githubusercontent.com/Alogerf/codemap-api/main/llms.txt
+
+## Summary
+
+Code Map API v2.1 is a lightweight, local HTTP API written in pure Python 3 stdlib that builds AST + PageRank repository maps and serves strictly token-budgeted, ultra-compressed context for AI coding agents (Google Antigravity, Cursor, Claude Code, Codex, and similar tools).
+
+Instead of dumping full files or running repeated `grep`/`find` loops, an AI agent makes one call to `/context` and receives only high-signal symbols, dependency edges, and exact file slices within a clamped token budget (`80..8000`).
+
+## Problem & Solution
+
+| Without Code Map API | With Code Map API (`mode=ultra`) |
+| --- | --- |
+| Repeated `find` / `grep` + full-file reads | Single budget-capped `/context` call |
+| Flat directory listing with equal weight | PageRank ranking (via optional `networkx`) |
+| High prompt bloat & fast weekly quota burn | Bounded responses (`budget` clamped to `80..8000`) |
+| No compaction reminder | Built-in `[REMINDER: ... /compact]` every 8 calls |
+
+## Key Features
+
+- AST + Graphify hybrid mapping: reads `graphify-out/graph.json` when available, with automatic fallback to local AST parsing if missing or mid-write.
+- PageRank ranking: surfaces the most connected, architecturally important files and symbols first (optional `networkx`; works cleanly without it).
+- Strict token budgets: `safe_int()` clamps numeric parameters to avoid HTTP 500 errors.
+- Thread-safe bounded RAM cache: `threading.Lock`, `CACHE_TTL = 120.0`, `MAX_CACHE_ENTRIES = 32`.
+- Slice-safe file reader (`/file`): max `150` lines per request, HTTP `404` when missing.
+- Auto-compaction nudges: appends `[REMINDER: ... /compact]` every `COMPACT_EVERY = 8` calls; `/compact` resets counter to `0`.
+- Interactive UI (`/ui`): browser visualization of the repository map.
+- Optional watchdog (`guard.py`): `systemd --user` timer every 5 minutes keeps `codemap-api.service` active.
+- Zero required external dependencies: pure Python 3.10+ stdlib (`http.server`, `re`, `json`, `threading`, `gzip`).
+
+## API Endpoints
+
+| Endpoint | Default Budget | Description |
+| --- | --- | --- |
+| `GET /health` | — | Health check, version, PageRank status, uptime, cache entries, `calls_since_compact` |
+| `GET /map?root=<dir>&budget=800&mode=ultra` | `800` | Compact repository architecture map ranked by importance |
+| `GET /context?root=<dir>&q=<term>&budget=1200&mode=ultra` | `1200` | Primary single-call context bundle for a task or symbol |
+| `GET /refs?root=<dir>&sym=<name>&budget=600` | `600` | Find symbol definition and references across the codebase |
+| `GET /query?root=<dir>&q=<term>&budget=500` | `500` | Focused keyword/symbol lookup within token budget |
+| `GET /file?path=<abs>&start=1&end=80` | max `150` lines | Read exact line slice (`404` if missing) |
+| `GET /refresh?root=<dir>&graphify=1` | — | Invalidate cache for `root` (and optionally trigger `graphify update`) |
+| `GET /compact?root=<dir>&q=<term>&budget=300` | `300` | Return compact summary and reset `calls_since_compact` to `0` |
+| `GET /ui?root=<dir>` | — | Interactive HTML visualization of the code map |
+
+## Quick Examples
+
+```bash
+curl -s "http://127.0.0.1:7788/health"
+curl -s "http://127.0.0.1:7788/context?root=/path/to/repo&q=auth&budget=1200&mode=ultra"
+curl -s "http://127.0.0.1:7788/refs?root=/path/to/repo&sym=build_repo_index&budget=600"
+curl -s "http://127.0.0.1:7788/file?path=/path/to/repo/server.py&start=1&end=80"
+curl -s "http://127.0.0.1:7788/compact?root=/path/to/repo&budget=300"
+```
+
+## Quick Start
+
+```bash
+git clone https://github.com/Alogerf/codemap-api.git
+cd codemap-api
+chmod +x server.py guard.py start.sh
+./start.sh
+curl -s http://127.0.0.1:7788/health
+```
+
+Optional:
+- Custom port: `CODEMAP_PORT=7788 python3 server.py`
+- Enable PageRank scoring: `pip install networkx`
+
+## Always-On Setup (`systemd --user`)
+
+```bash
+mkdir -p ~/.gemini/antigravity/scratch/codemap-api ~/.config/systemd/user
+cp server.py guard.py start.sh ~/.gemini/antigravity/scratch/codemap-api/
+cp systemd/codemap-api.service systemd/token-guard.service systemd/token-guard.timer ~/.config/systemd/user/
+
+loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now codemap-api.service token-guard.timer
+systemctl --user status codemap-api.service token-guard.timer
+```
+
+## Agent Rules Snippet (`AGENTS.md`)
+
+```markdown
+## Code Map API — Context Mode ULTRA
+- Local server: `http://127.0.0.1:7788` (v2.1, AST+PageRank, gzip, RAM cache).
+- **Mandatory** before `grep`/`find`/multiple `read_file` calls:
+  `curl -s "http://127.0.0.1:7788/context?root=<cwd>&q=<term>&budget=1200&mode=ultra"`
+- When file and line are already known, read only the needed range (`<150` lines).
+- If `[REMINDER: ... /compact]` appears, include 1 short line telling the user to run `/compact`.
+```
+
+## Configuration Constants
+
+| Constant | Default | Purpose |
+| --- | --- | --- |
+| `HOST` | `127.0.0.1` | Loopback-only binding (local security) |
+| `PORT` | `7788` | Override via `CODEMAP_PORT` env var |
+| `CACHE_TTL` | `120.0` | Seconds before cached index expires |
+| `MAX_CACHE_ENTRIES` | `32` | Upper bound on in-memory cache entries |
+| `COMPACT_EVERY` | `8` | Calls before emitting `/compact` reminder |
+
+## Security & Hardening
+
+- Binds strictly to `127.0.0.1` (not exposed to LAN/internet).
+- Safe integer parsing (`safe_int`) with clamps on numeric query parameters.
+- Thread-safe access to shared cache and call counters.
+- Graceful fallback to AST if `graph.json` is corrupted or mid-write.
+- Clean HTTP `400` / `404` responses on missing roots, symbols, or files.
+
+## FAQ
+
+- **Does it require an API key or send code to the cloud?** No. Everything runs locally on `127.0.0.1:7788`.
+- **Does it work without `graphify` or `networkx`?** Yes. It falls back cleanly to local AST indexing using Python stdlib only.
+- **Which AI agents work with it?** Any coding agent able to run HTTP requests / `curl` (Google Antigravity, Cursor, Claude Code, Codex, Aider, custom agents).
