@@ -1,0 +1,13 @@
+[Unit]
+Description=Code Map API v2.1 (Context Mode ULTRA for Antigravity)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.gemini/antigravity/scratch/codemap-api/server.py
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

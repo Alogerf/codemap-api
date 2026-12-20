@@ -1,0 +1,6 @@
+[Unit]
+Description=Token Stack Guard (keeps token-optimizer & codemap-api active)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.gemini/antigravity/scratch/codemap-api/guard.py
