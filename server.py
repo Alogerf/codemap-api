@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight local Code Map API v2.3 (stdlib + networkx PageRank, hardened loopback)."""
+"""Lightweight local Code Map API v2.4 (stdlib + networkx PageRank, hardened max-ultra)."""
 import ast
 import collections
 import fnmatch
@@ -50,7 +50,7 @@ SECRET_RES = (
     re.compile(r"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token)\b(\s*[:=]\s*['\"]?)([^'\"\s,;]{8,})(['\"]?)"),
 )
 MAX_FILE_BYTES = int(os.environ.get("CODEMAP_MAX_FILE_BYTES", str(2 * 1024 * 1024)))
-MAX_GRAPH_BYTES = int(os.environ.get("CODEMAP_MAX_GRAPH_BYTES", str(20 * 1024 * 1024)))
+MAX_GRAPH_BYTES = int(os.environ.get("CODEMAP_MAX_GRAPH_BYTES", str(40 * 1024 * 1024)))
 MAX_GRAPH_NODES = int(os.environ.get("CODEMAP_MAX_GRAPH_NODES", "30000"))
 MAX_GRAPH_LINKS = int(os.environ.get("CODEMAP_MAX_GRAPH_LINKS", "100000"))
 MAX_LINE_CHARS = 500
@@ -229,7 +229,7 @@ def maybe_remind_compact(text: str) -> str:
         CALL_COUNT += 1
         n = CALL_COUNT
     if n % COMPACT_EVERY == 0:
-        return text.rstrip() + f"\n[REMINDER: {n} calls — run /compact in chat to save weekly quota]"
+        return text.rstrip() + f"\n[REMINDER: {n} calls — /compact]"
     return text
 
 
@@ -260,7 +260,7 @@ def compact_summary(root: str, q: str, budget: int) -> str:
     top_files = []
     for rel in idx["ranked"][:12]:
         syms = ",".join(n for n, _ in rank_syms(idx["files"][rel]["syms"], 4))
-        top_files.append(f"{rel}" + (f"({syms})" if syms else ""))
+        top_files.append(f"{short_path(rel)}" + (f"({syms})" if syms else ""))
     out = [f"COMPACT {os.path.basename(root)} ast:{len(idx['files'])}f", "TOP:" + " | ".join(top_files)]
     if q:
         ql = q.lower()
@@ -462,11 +462,11 @@ def build_ast_map(root: str, budget: int, mode: str = "ultra") -> str:
                 rel_parts.append(">" + ",".join(sorted(os.path.basename(x) for x in list(info["edges_in"])[:3])))
             edge_tag = (" " + " ".join(rel_parts)) if rel_parts else ""
             by_dir[d or "."].append(fn + (f"#{s}" if s else "") + edge_tag)
-        lines = [f"M {root} ({len(files)}f,{'pr' if HAS_NX else 'deg'}) [file#sym:line <imp >usedBy]"]
+        lines = [f"M {os.path.basename(root)} ({len(files)}f,{'pr' if HAS_NX else 'deg'})"]
         for d, entries in by_dir.items():
             lines.append(f"[{d}] " + " | ".join(entries))
         return clamp_budget("\n".join(lines), budget, root=root)
-    lines = [f"MAP {root} (ast+{'pagerank' if HAS_NX else 'deg'}: {len(files)} files, mode={mode})"]
+    lines = [f"MAP {os.path.basename(root)} (ast+{'pagerank' if HAS_NX else 'deg'}: {len(files)} files, mode={mode})"]
     for rel in ranked:
         info = files[rel]
         s = ", ".join(f"{n}:{ln}" for n, ln in info["syms"][:max_syms])
@@ -557,8 +557,9 @@ def query_project(root: str, q: str, budget: int, mode: str = "ultra") -> str:
                         break
             return clamp_budget("\n".join(lines), budget)
     out = [f"Q '{q}'"]
-    lim = 72 if mode == "ultra" else 110
-    max_hits = 20 if mode == "ultra" else 35
+    lim = 64 if mode == "ultra" else 110
+    max_hits = 18 if mode == "ultra" else 35
+    grouped = collections.defaultdict(list)
     count = 0
     for dp, dirs, fns in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
@@ -577,12 +578,22 @@ def query_project(root: str, q: str, budget: int, mode: str = "ultra") -> str:
                 with open(real, encoding="utf-8", errors="ignore") as f:
                     for i, line in enumerate(f, 1):
                         if ql in line.lower():
-                            out.append(f"{rel}:{i}: {tight_line(line, lim)}")
+                            if mode == "ultra":
+                                grouped[short_path(rel)].append(f"{i}:{tight_line(line, lim)}")
+                            else:
+                                out.append(f"{rel}:{i}: {tight_line(line, lim)}")
                             count += 1
                             if count >= max_hits:
-                                return clamp_budget("\n".join(out), budget)
+                                break
             except OSError:
                 continue
+            if count >= max_hits:
+                break
+        if count >= max_hits:
+            break
+    if mode == "ultra":
+        for fkey, hits in grouped.items():
+            out.append(f"{fkey}\n" + "\n".join(f" {h}" for h in hits))
     return clamp_budget("\n".join(out), budget)
 
 
@@ -611,11 +622,11 @@ def def_snippets(root: str, q: str, limit: int = 3, idx: dict = None) -> list:
                     raw = lines[ln - 1].strip()
                     if not raw or raw.startswith(("#", "//")):
                         continue
-                    chunk.append(f"{ln}:{tight_line(raw, 84)}")
+                    chunk.append(f"{ln}:{tight_line(raw, 76)}")
                     if len(chunk) >= 3:
                         break
                 if chunk:
-                    snips.append(f"S {rel}:{lineno}\n" + "\n".join(chunk))
+                    snips.append(f"S {short_path(rel)}:{lineno}\n" + "\n".join(chunk))
                 if len(snips) >= limit:
                     return snips
     return snips
@@ -648,8 +659,8 @@ def build_context_bundle(root: str, q: str, budget: int, mode: str = "ultra") ->
             neighbors.update(info["edges_out"])
     if neighbors:
         nb_cap = max(60, (budget * 10) // 100)
-        parts.append(clamp_budget("NB:" + ",".join(sorted(neighbors)[:12]), nb_cap))
-    return clamp_budget("\n\n".join(parts), budget, root=root, q=q)
+        parts.append(clamp_budget("NB:" + ",".join(short_path(x) for x in sorted(neighbors)[:12]), nb_cap))
+    return clamp_budget("\n".join(parts), budget, root=root, q=q)
 
 
 def read_slice(path: str, start: int, end: int) -> str:
@@ -736,7 +747,7 @@ def render_ui_html(root: str) -> str:
         )
     mode_lbl = f"graphify ({len(g.get('nodes',[]))}n/{len(g.get('links',g.get('edges',[])))}e)" if g else f"AST + {'PageRank' if HAS_NX else 'deg'} ({len(files)}f/{len(net_edges)}e)"
     return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<title>Code Map API v2.3 — {esc(os.path.basename(root))}</title>
+<title>Code Map API v2.4 — {esc(os.path.basename(root))}</title>
 <style>
 body{{background:#0d1117;color:#e6edf3;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;padding:18px}}
 h1{{font-size:16px;margin:0 0 10px;color:#58a6ff}}
@@ -761,7 +772,7 @@ button{{background:#238636;border:0;color:#fff;padding:7px 14px;border-radius:6p
 pre{{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;font-size:12px;max-height:260px}}
 h2{{font-size:13px;color:#8b949e;margin:14px 0 6px;text-transform:uppercase;letter-spacing:.5px}}
 </style></head><body>
-<h1>Code Map API v2.3 — Rede / Teia de Conexões</h1>
+<h1>Code Map API v2.4 — Rede / Teia de Conexões</h1>
 <form method="get" action="/ui">
 <input name="root" value="{esc(root)}" placeholder="/caminho/do/projeto"/>
 <button type="submit">Mapear</button>
@@ -930,7 +941,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(
                 200,
                 json.dumps({
-                    "ok": True, "version": "2.3", "port": PORT,
+                    "ok": True, "version": "2.4", "port": PORT,
                     "pagerank": HAS_NX, "uptime_s": round(time.time() - START_TS, 1),
                     "calls_since_compact": calls, "compact_every": COMPACT_EVERY,
                     "cache_entries": c_entries, "auth": REQUIRE_AUTH,
@@ -952,7 +963,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(200, render_ui_html(root), "text/html; charset=utf-8", {"Content-Security-Policy": csp})
         if p == "/map":
             root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
-            budget = safe_int(qs.get("budget", ["800"])[0], 800, 80, 8000)
+            budget = safe_int(qs.get("budget", ["600"])[0], 600, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
             if not root:
                 return self.send_text(403, "ERROR: root not allowed or not found")
@@ -962,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/context":
             root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             q = qs.get("q", [""])[0]
-            budget = safe_int(qs.get("budget", ["1200"])[0], 1200, 80, 8000)
+            budget = safe_int(qs.get("budget", ["900"])[0], 900, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
             if not root:
                 return self.send_text(403, "ERROR: root not allowed or not found")
@@ -970,7 +981,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/refs":
             root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             sym = qs.get("sym", [""])[0].strip()
-            budget = safe_int(qs.get("budget", ["600"])[0], 600, 80, 8000)
+            budget = safe_int(qs.get("budget", ["450"])[0], 450, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
             if not root or not sym:
                 return self.send_text(400, "ERROR: need allowed root and sym")
@@ -978,7 +989,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/query":
             root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             q = qs.get("q", [""])[0]
-            budget = safe_int(qs.get("budget", ["500"])[0], 500, 80, 8000)
+            budget = safe_int(qs.get("budget", ["400"])[0], 400, 80, 8000)
             mode = qs.get("mode", ["ultra"])[0]
             if not root:
                 return self.send_text(403, "ERROR: root not allowed or not found")
@@ -988,7 +999,7 @@ class Handler(BaseHTTPRequestHandler):
                 CALL_COUNT = 0
             root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             q = qs.get("q", [""])[0]
-            budget = safe_int(qs.get("budget", ["300"])[0], 300, 80, 4000)
+            budget = safe_int(qs.get("budget", ["250"])[0], 250, 80, 4000)
             if not root:
                 return self.send_text(403, "ERROR: root not allowed or not found")
             return self.send_text(200, compact_summary(root, q, budget))
@@ -1020,5 +1031,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"codemap-api v2.3 listening on http://{HOST}:{PORT} (pagerank={HAS_NX}, auth={REQUIRE_AUTH}, roots={len(ALLOWED_ROOTS)})", flush=True)
+    print(f"codemap-api v2.4 listening on http://{HOST}:{PORT} (pagerank={HAS_NX}, auth={REQUIRE_AUTH}, roots={len(ALLOWED_ROOTS)})", flush=True)
     srv.serve_forever()

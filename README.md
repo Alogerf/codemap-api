@@ -1,4 +1,4 @@
-# Code Map API v2.3
+# Code Map API v2.4
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
@@ -40,7 +40,7 @@ Instead of dumping whole files or running repeated broad `grep` / `find` loops, 
 
 ```mermaid
 flowchart LR
-    Agent["AI Coding Agent"] -->|HTTP GET| API["codemap-api v2.3\n127.0.0.1:7788"]
+    Agent["AI Coding Agent"] -->|HTTP GET| API["codemap-api v2.4\n127.0.0.1:7788"]
     API --> Cache["Thread-Safe RAM Cache\nTTL 120s | Max 32"]
     Cache --> Graph{"graphify-out/graph.json?"}
     Graph -->|Yes| NX["Graph Map + PageRank"]
@@ -128,7 +128,7 @@ Add this to your global AI agent rules so it calls the API before broad searches
 
 ```markdown
 ## Code Map API — Context Mode ULTRA
-- Local server: `http://127.0.0.1:7788` (v2.3, AST+PageRank, gzip, RAM cache).
+- Local server: `http://127.0.0.1:7788` (v2.4, AST+PageRank, gzip, RAM cache).
 - **Mandatory** before `grep`/`find`/multiple `read_file` calls:
   `curl -s "http://127.0.0.1:7788/context?root=<cwd>&q=<term>&budget=1200&mode=ultra"`
 - When file and line are already known, read only the needed range (`<150` lines).

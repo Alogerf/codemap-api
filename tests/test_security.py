@@ -187,6 +187,15 @@ class SecurityTests(unittest.TestCase):
             )
             self.assertEqual(code, 403, f"expected 403 on {ep}")
 
+    def test_map_does_not_echo_absolute_root_path(self):
+        code, _, body = self.req(
+            "GET",
+            f"/map?root={urllib.parse.quote(self.allowed)}&mode=ultra",
+            self.auth_headers(),
+        )
+        self.assertEqual(code, 200)
+        self.assertNotIn(self.allowed, body)
+
 
 if __name__ == "__main__":
     unittest.main()
