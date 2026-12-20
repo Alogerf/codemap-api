@@ -18,6 +18,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile check
-        run: python3 -m py_compile server.py guard.py tests/test_security.py
+        run: python3 -m py_compile server.py guard.py squeeze.py tests/test_security.py
       - name: Run security test suite
         run: python3 -m unittest discover -s tests -v

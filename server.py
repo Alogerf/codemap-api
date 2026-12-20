@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Lightweight local Code Map API v2.4 (stdlib + networkx PageRank, hardened max-ultra)."""
+"""Lightweight local Code Map API v3.0 (AST+PageRank+Symbol+Delta+State, hardened)."""
 import ast
 import collections
 import fnmatch
 import gzip
+import hashlib
 import hmac
 import html
 import json
@@ -61,6 +62,12 @@ TOKEN_FILE = os.environ.get(
     "CODEMAP_TOKEN_FILE",
     os.path.join(os.path.expanduser("~"), ".config", "codemap-api", "token"),
 )
+STATE_FILE = os.environ.get(
+    "CODEMAP_STATE_FILE",
+    os.path.join(os.path.expanduser("~"), ".config", "codemap-api", "state.json"),
+)
+STATE_LOCK = threading.Lock()
+MAX_STATE_BYTES = 4096
 REQ_SEM = threading.BoundedSemaphore(MAX_CONCURRENT)
 RATE_LOCK = threading.Lock()
 RATE_WINDOW = collections.deque()
@@ -682,6 +689,188 @@ def read_slice(path: str, start: int, end: int) -> str:
     return redact_secrets("\n".join(out))
 
 
+def extract_symbol(root: str, sym: str, budget: int) -> str:
+    """Return only the exact AST/brace block of a function/class instead of reading 150 lines."""
+    idx = build_repo_index(root)
+    match = None
+    for exact in (True, False):
+        for rel in idx["ranked"]:
+            for name, lineno in idx["files"][rel]["syms"]:
+                if (name == sym) if exact else (name.lower() == sym.lower()):
+                    match = (rel, name, lineno)
+                    break
+            if match:
+                break
+        if match:
+            break
+    if not match:
+        return f"ERROR: symbol not found: {sym}"
+    rel, name, start = match
+    full = os.path.realpath(os.path.join(root, rel))
+    if not os.path.isfile(full) or is_sensitive_path(full) or not is_within_allowed(full):
+        return "ERROR: file unavailable"
+    try:
+        if os.path.getsize(full) > MAX_FILE_BYTES:
+            return "ERROR: file too large"
+        raw = open(full, encoding="utf-8", errors="ignore").read()
+    except OSError:
+        return "ERROR: file unavailable"
+    lines = raw.splitlines()
+    end = min(len(lines), start + 35)
+    ext = os.path.splitext(full)[1].lower()
+    if ext == ".py":
+        try:
+            tree = ast.parse(raw)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.name == name and getattr(node, "lineno", 0) == start:
+                        end = min(len(lines), getattr(node, "end_lineno", end), start + 119)
+                        break
+        except SyntaxError:
+            pass
+    elif ext in {".java", ".kt", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".c", ".h", ".cpp", ".cs", ".php"}:
+        depth = 0
+        seen_open = False
+        for ln in range(start, min(len(lines) + 1, start + 120)):
+            s = lines[ln - 1]
+            depth += s.count("{") - s.count("}")
+            if "{" in s:
+                seen_open = True
+            if seen_open and depth <= 0:
+                end = ln
+                break
+    out = [f"SYM {name}@{short_path(rel)}:{start}-{end}"]
+    for ln in range(start, end + 1):
+        clean = lines[ln - 1].rstrip()
+        if len(clean) > MAX_LINE_CHARS:
+            clean = clean[: MAX_LINE_CHARS - 1] + "…"
+        out.append(f"{ln}:{clean}")
+    return clamp_budget(redact_secrets("\n".join(out)), budget)
+
+
+def file_deps(root: str, file_arg: str, budget: int) -> str:
+    """Return 1-hop imports, callers, and top symbols for one file."""
+    cand = file_arg if os.path.isabs(file_arg) else os.path.join(root, file_arg)
+    real = resolve_allowed_file(cand)
+    if not real:
+        return "ERROR: file not allowed or not found"
+    try:
+        if os.path.commonpath([real, root]) != root:
+            return "ERROR: file outside root"
+    except ValueError:
+        return "ERROR: file outside root"
+    rel = os.path.relpath(real, root)
+    idx = build_repo_index(root)
+    info = idx["files"].get(rel)
+    if not info:
+        return f"DEPS {short_path(rel)} (unindexed)"
+    out = [f"DEPS {short_path(rel)}"]
+    if info["edges_out"]:
+        out.append("OUT:" + ",".join(short_path(x) for x in sorted(info["edges_out"])[:15]))
+    if info["edges_in"]:
+        out.append("IN:" + ",".join(short_path(x) for x in sorted(info["edges_in"])[:15]))
+    if info["syms"]:
+        out.append("SYMS:" + ",".join(f"{n}:{ln}" for n, ln in rank_syms(info["syms"], 12)))
+    return clamp_budget("\n".join(out), budget)
+
+
+def git_delta(root: str, budget: int) -> str:
+    """Return ultra-compressed git diff (only changed files, hunks, and +/- lines)."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", root, "diff", "--unified=0", "--no-color"],
+            capture_output=True, text=True, timeout=4, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "ERROR: git unavailable"
+    if res.returncode != 0:
+        return "ERROR: not a git repo"
+    raw = res.stdout.strip()
+    if not raw:
+        st = subprocess.run(
+            ["git", "-C", root, "status", "--short"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        lines = [l for l in st.stdout.splitlines() if l.strip()][:15]
+        return clamp_budget("DELTA clean" + ("\n" + "\n".join(lines) if lines else ""), budget)
+    out = [f"DELTA {os.path.basename(root)}"]
+    skip_file = False
+    for line in raw.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split(" b/", 1)
+            rel = parts[1].strip() if len(parts) == 2 else ""
+            skip_file = bool(rel) and is_sensitive_path(os.path.join(root, rel))
+            if not skip_file:
+                out.append(f"F {short_path(rel)}")
+        elif skip_file:
+            continue
+        elif line.startswith("@@"):
+            out.append(tight_line(line, 80))
+        elif line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
+            out.append(line[0] + tight_line(line[1:], 84))
+        if len(out) >= 120:
+            break
+    return clamp_budget(redact_secrets("\n".join(out)), budget)
+
+
+def _state_key(root: str) -> str:
+    return hashlib.sha256(root.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_all_state() -> dict:
+    if not os.path.isfile(STATE_FILE):
+        return {}
+    try:
+        data = json.load(open(STATE_FILE, encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_all_state(data: dict) -> None:
+    os.makedirs(os.path.dirname(STATE_FILE), mode=0o700, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, STATE_FILE)
+
+
+def get_project_state(root: str) -> str:
+    with STATE_LOCK:
+        entry = _load_all_state().get(_state_key(root))
+    if not isinstance(entry, dict):
+        return f"STATE {os.path.basename(root)} (empty)"
+    out = [f"STATE {os.path.basename(root)}"]
+    for label, key in (("GOAL", "goal"), ("DEC", "decisions"), ("FILES", "touched"), ("NEXT", "next")):
+        val = entry.get(key)
+        if isinstance(val, list) and val:
+            out.append(f"{label}: " + " | ".join(tight_line(str(x), 80) for x in val[:8]))
+        elif isinstance(val, str) and val.strip():
+            out.append(f"{label}: {tight_line(val, 140)}")
+    return redact_secrets("\n".join(out))
+
+
+def set_project_state(root: str, payload: dict) -> dict:
+    clean = {}
+    for k in ("goal", "next"):
+        if k in payload and isinstance(payload[k], str):
+            clean[k] = redact_secrets(tight_line(payload[k], 160))
+    for k in ("decisions", "touched"):
+        if k in payload and isinstance(payload[k], list):
+            clean[k] = [redact_secrets(tight_line(str(x), 100)) for x in payload[k][:10] if str(x).strip()]
+    clean["updated"] = int(time.time())
+    with STATE_LOCK:
+        all_st = _load_all_state()
+        all_st[_state_key(root)] = clean
+        if len(all_st) > 64:
+            oldest = sorted(all_st.items(), key=lambda kv: kv[1].get("updated", 0))[: len(all_st) - 64]
+            for k, _ in oldest:
+                all_st.pop(k, None)
+        _save_all_state(all_st)
+    return clean
+
+
 def render_ui_html(root: str) -> str:
     idx = build_repo_index(root)
     files, ranked, scores = idx["files"], idx["ranked"], idx["scores"]
@@ -747,7 +936,7 @@ def render_ui_html(root: str) -> str:
         )
     mode_lbl = f"graphify ({len(g.get('nodes',[]))}n/{len(g.get('links',g.get('edges',[])))}e)" if g else f"AST + {'PageRank' if HAS_NX else 'deg'} ({len(files)}f/{len(net_edges)}e)"
     return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<title>Code Map API v2.4 — {esc(os.path.basename(root))}</title>
+<title>Code Map API v3.0 — {esc(os.path.basename(root))}</title>
 <style>
 body{{background:#0d1117;color:#e6edf3;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;padding:18px}}
 h1{{font-size:16px;margin:0 0 10px;color:#58a6ff}}
@@ -772,7 +961,7 @@ button{{background:#238636;border:0;color:#fff;padding:7px 14px;border-radius:6p
 pre{{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;font-size:12px;max-height:260px}}
 h2{{font-size:13px;color:#8b949e;margin:14px 0 6px;text-transform:uppercase;letter-spacing:.5px}}
 </style></head><body>
-<h1>Code Map API v2.4 — Rede / Teia de Conexões</h1>
+<h1>Code Map API v3.0 — Rede / Teia de Conexões</h1>
 <form method="get" action="/ui">
 <input name="root" value="{esc(root)}" placeholder="/caminho/do/projeto"/>
 <button type="submit">Mapear</button>
@@ -914,7 +1103,38 @@ class Handler(BaseHTTPRequestHandler):
     def _reject_method(self):
         self.send_text(405, "ERROR: method not allowed")
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = _reject_method
+    do_PUT = do_DELETE = do_PATCH = _reject_method
+
+    def do_POST(self):
+        if not self._valid_host() or not self._valid_origin():
+            return self.send_text(403, "ERROR: forbidden host or origin")
+        if not allow_rate():
+            return self.send_text(429, "ERROR: rate limit exceeded")
+        u = urlparse(self.path)
+        if u.path != "/state":
+            return self.send_text(405, "ERROR: method not allowed")
+        qs = parse_qs(u.query)
+        if not self._authorized(qs):
+            return self.send_text(401, "ERROR: unauthorized")
+        root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
+        if not root:
+            return self.send_text(403, "ERROR: root not allowed or not found")
+        length = safe_int(self.headers.get("Content-Length", "0"), 0, 0, MAX_STATE_BYTES + 1)
+        if length <= 0 or length > MAX_STATE_BYTES:
+            return self.send_text(413, "ERROR: payload size invalid")
+        if not REQ_SEM.acquire(blocking=False):
+            return self.send_text(503, "ERROR: server busy")
+        try:
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+            if not isinstance(payload, dict):
+                return self.send_text(400, "ERROR: expected JSON object")
+            set_project_state(root, payload)
+            return self.send_text(200, json.dumps({"ok": True}), "application/json")
+        except ValueError:
+            return self.send_text(400, "ERROR: invalid JSON")
+        finally:
+            REQ_SEM.release()
 
     def do_GET(self):
         if not self._valid_host() or not self._valid_origin():
@@ -941,7 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(
                 200,
                 json.dumps({
-                    "ok": True, "version": "2.4", "port": PORT,
+                    "ok": True, "version": "3.0", "port": PORT,
                     "pagerank": HAS_NX, "uptime_s": round(time.time() - START_TS, 1),
                     "calls_since_compact": calls, "compact_every": COMPACT_EVERY,
                     "cache_entries": c_entries, "auth": REQUIRE_AUTH,
@@ -1010,6 +1230,31 @@ class Handler(BaseHTTPRequestHandler):
             start = safe_int(qs.get("start", ["1"])[0], 1, 1, 10_000_000)
             end = safe_int(qs.get("end", [str(start + 79)])[0], start + 79, start, start + 149)
             return self.send_text(200, maybe_remind_compact(read_slice(fpath, start, end)))
+        if p == "/symbol":
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
+            sym = qs.get("sym", [""])[0].strip()
+            budget = safe_int(qs.get("budget", ["450"])[0], 450, 80, 4000)
+            if not root or not sym:
+                return self.send_text(400, "ERROR: need allowed root and sym")
+            return self.send_text(200, maybe_remind_compact(extract_symbol(root, sym, budget)))
+        if p == "/deps":
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
+            farg = qs.get("file", [""])[0].strip()
+            budget = safe_int(qs.get("budget", ["300"])[0], 300, 80, 2000)
+            if not root or not farg:
+                return self.send_text(400, "ERROR: need allowed root and file")
+            return self.send_text(200, maybe_remind_compact(file_deps(root, farg, budget)))
+        if p == "/delta":
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
+            budget = safe_int(qs.get("budget", ["500"])[0], 500, 80, 4000)
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
+            return self.send_text(200, maybe_remind_compact(git_delta(root, budget)))
+        if p == "/state":
+            root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
+            if not root:
+                return self.send_text(403, "ERROR: root not allowed or not found")
+            return self.send_text(200, get_project_state(root))
         if p == "/refresh":
             root = resolve_allowed_root(qs.get("root", [""])[0] or (ALLOWED_ROOTS[0] if ALLOWED_ROOTS else ""))
             if not root:
@@ -1025,11 +1270,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(200, json.dumps({"ok": True, "cleared": os.path.basename(root)}), "application/json")
         return self.send_text(
             404,
-            "Endpoints: /health, /map, /context, /refs, /query, /compact, /file, /refresh, /ui",
+            "Endpoints: /health, /map, /context, /symbol, /deps, /delta, /state, /refs, /query, /compact, /file, /refresh, /ui",
         )
 
 
 if __name__ == "__main__":
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"codemap-api v2.4 listening on http://{HOST}:{PORT} (pagerank={HAS_NX}, auth={REQUIRE_AUTH}, roots={len(ALLOWED_ROOTS)})", flush=True)
+    print(f"codemap-api v3.0 listening on http://{HOST}:{PORT} (pagerank={HAS_NX}, auth={REQUIRE_AUTH}, roots={len(ALLOWED_ROOTS)})", flush=True)
     srv.serve_forever()

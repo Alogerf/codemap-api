@@ -53,6 +53,7 @@ class SecurityTests(unittest.TestCase):
             "CODEMAP_PORT": str(cls.port),
             "CODEMAP_TOKEN": cls.token,
             "CODEMAP_ALLOWED_ROOTS": cls.allowed,
+            "CODEMAP_STATE_FILE": os.path.join(cls.tmp.name, "state.json"),
             "CODEMAP_REQUIRE_AUTH": "1",
             "CODEMAP_RATE_LIMIT": "100",
         })
@@ -85,17 +86,17 @@ class SecurityTests(unittest.TestCase):
             cls.proc.kill()
         cls.tmp.cleanup()
 
-    def req(self, method, path, headers=None):
+    def req(self, method, path, headers=None, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
         h = {"Host": f"127.0.0.1:{self.port}"}
         if headers:
             h.update(headers)
-        conn.request(method, path, headers=h)
+        conn.request(method, path, body=body, headers=h)
         resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
+        rbody = resp.read().decode("utf-8", errors="replace")
         hdrs = dict(resp.getheaders())
         conn.close()
-        return resp.status, hdrs, body
+        return resp.status, hdrs, rbody
 
     def auth_headers(self):
         return {"X-CodeMap-Token": self.token}
@@ -195,6 +196,72 @@ class SecurityTests(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertNotIn(self.allowed, body)
+
+    def test_symbol_and_deps_and_redaction(self):
+        code, _, body = self.req(
+            "GET",
+            f"/symbol?root={urllib.parse.quote(self.allowed)}&sym=greet",
+            self.auth_headers(),
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("SYM greet@app.py:", body)
+        self.assertIn("[REDACTED]", body)
+        self.assertNotIn("sk-testsecretvalue1234567890abcdef", body)
+
+        code, _, body = self.req(
+            "GET",
+            f"/deps?root={urllib.parse.quote(self.allowed)}&file=app.py",
+            self.auth_headers(),
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("DEPS app.py", body)
+        self.assertIn("greet:1", body)
+
+        code, _, body = self.req(
+            "GET",
+            f"/deps?root={urllib.parse.quote(self.allowed)}&file={urllib.parse.quote(self.secret_outside)}",
+            self.auth_headers(),
+        )
+        self.assertIn("ERROR:", body)
+
+    def test_state_auth_limits_and_redaction(self):
+        qroot = urllib.parse.quote(self.allowed)
+        # Unauth POST blocked
+        code, _, _ = self.req("POST", f"/state?root={qroot}", body=b'{"goal":"x"}')
+        self.assertEqual(code, 401)
+        # Oversized POST blocked
+        code, _, _ = self.req("POST", f"/state?root={qroot}", self.auth_headers(), body=b"A" * 5000)
+        self.assertEqual(code, 413)
+        # Valid POST with secret gets redacted
+        payload = json.dumps({
+            "goal": "ship v3.0 with sk-testsecretvalue1234567890abcdef",
+            "decisions": ["keep stdlib only"],
+            "touched": ["server.py"],
+            "next": "verify",
+        }).encode("utf-8")
+        code, _, _ = self.req("POST", f"/state?root={qroot}", self.auth_headers(), body=payload)
+        self.assertEqual(code, 200)
+        code, _, body = self.req("GET", f"/state?root={qroot}", self.auth_headers())
+        self.assertEqual(code, 200)
+        self.assertIn("GOAL: ship v3.0 with [REDACTED]", body)
+        self.assertNotIn("sk-testsecretvalue1234567890abcdef", body)
+
+    def test_squeeze_cli_compression_and_redaction(self):
+        squeeze_py = os.path.join(REPO_DIR, "squeeze.py")
+        noisy = "\n".join(
+            ["> Task :compileJava UP-TO-DATE"] * 120
+            + ["Downloading https://example.test/dep.jar"] * 50
+            + ["app.py:42: ERROR: boom with sk-testsecretvalue1234567890abcdef"]
+            + ["BUILD FAILED"]
+        )
+        res = subprocess.run(
+            [sys.executable, squeeze_py, "--budget", "120"],
+            input=noisy, text=True, capture_output=True, check=True,
+        )
+        self.assertLess(len(res.stdout), 600)
+        self.assertIn("ERROR: boom with [REDACTED]", res.stdout)
+        self.assertNotIn("sk-testsecretvalue1234567890abcdef", res.stdout)
+        self.assertIn("BUILD FAILED", res.stdout)
 
 
 if __name__ == "__main__":

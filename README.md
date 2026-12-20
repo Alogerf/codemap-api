@@ -1,4 +1,4 @@
-# Code Map API v2.4
+# Code Map API v3.0
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
@@ -40,7 +40,7 @@ Instead of dumping whole files or running repeated broad `grep` / `find` loops, 
 
 ```mermaid
 flowchart LR
-    Agent["AI Coding Agent"] -->|HTTP GET| API["codemap-api v2.4\n127.0.0.1:7788"]
+    Agent["AI Coding Agent"] -->|HTTP GET| API["codemap-api v3.0\n127.0.0.1:7788"]
     API --> Cache["Thread-Safe RAM Cache\nTTL 120s | Max 32"]
     Cache --> Graph{"graphify-out/graph.json?"}
     Graph -->|Yes| NX["Graph Map + PageRank"]
@@ -57,8 +57,12 @@ flowchart LR
 | --- | --- | --- |
 | `GET /health` | — | Health check, version, PageRank status, uptime, cache entries, `calls_since_compact`. |
 | `GET /map?root=<dir>&budget=800&mode=ultra` | `800` | Compact repository architecture map ranked by importance. |
-| `GET /context?root=<dir>&q=<term>&budget=1200&mode=ultra` | `1200` | Primary single-call context bundle for a task or symbol. |
-| `GET /refs?root=<dir>&sym=<name>&budget=600` | `600` | Find symbol definition and references across the codebase. |
+| `GET /context?root=<dir>&q=<term>&budget=900&mode=ultra` | `900` | Primary single-call context bundle for a task or symbol. |
+| `GET /symbol?root=<dir>&sym=<name>&budget=450` | `450` | Extract only the exact AST/brace block of a function or class. |
+| `GET /deps?root=<dir>&file=<rel>&budget=300` | `300` | Return 1-hop `imports`, `usedBy`, and top symbols for one file. |
+| `GET /delta?root=<dir>&budget=500` | `500` | Ultra-compressed `git diff --unified=0` (redacted, sensitive files skipped). |
+| `GET/POST /state?root=<dir>` | `<=250` | Compact persistent session memory (`goal`, `decisions`, `touched`, `next`). |
+| `GET /refs?root=<dir>&sym=<name>&budget=450` | `450` | Find symbol definition and grouped references across the codebase. |
 | `GET /query?root=<dir>&q=<term>&budget=500` | `500` | Focused keyword/symbol lookup within token budget. |
 | `GET /file?path=<abs>&start=1&end=80` | max `150` lines | Read an exact line slice (`404` if file does not exist). |
 | `GET /refresh?root=<dir>&graphify=1` | — | Invalidate cache for `root` (and optionally trigger `graphify update`). |
@@ -128,7 +132,7 @@ Add this to your global AI agent rules so it calls the API before broad searches
 
 ```markdown
 ## Code Map API — Context Mode ULTRA
-- Local server: `http://127.0.0.1:7788` (v2.4, AST+PageRank, gzip, RAM cache).
+- Local server: `http://127.0.0.1:7788` (v3.0, AST+PageRank, gzip, RAM cache).
 - **Mandatory** before `grep`/`find`/multiple `read_file` calls:
   `curl -s "http://127.0.0.1:7788/context?root=<cwd>&q=<term>&budget=1200&mode=ultra"`
 - When file and line are already known, read only the needed range (`<150` lines).
