@@ -1,4 +1,4 @@
-# Code Map API v2.1
+# Code Map API v2.2
 
 > Lightweight, zero-dependency local HTTP API (Python 3 stdlib) that builds AST + PageRank repository maps and serves strictly token-budgeted ultra-compressed context for AI coding agents (Google Antigravity, Cursor, Claude Code, Codex, and similar tools).
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight local Code Map API v2.1 (stdlib + networkx PageRank, 127.0.0.1:7788)."""
+"""Lightweight local Code Map API v2.2 (stdlib + networkx PageRank, 127.0.0.1:7788)."""
 import ast
 import collections
 import gzip
@@ -43,7 +43,18 @@ CACHE_LOCK = threading.Lock()
 COUNT_LOCK = threading.Lock()
 START_TS = time.time()
 CALL_COUNT = 0
-COMPACT_EVERY = 8
+COMPACT_EVERY = max(1, min(100, int(os.environ.get("CODEMAP_COMPACT_EVERY", "8") or "8")))
+WS_RE = re.compile(r"\s+")
+
+
+def tight_line(text: str, limit: int = 72) -> str:
+    s = WS_RE.sub(" ", text).strip()
+    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
+
+
+def short_path(path: str) -> str:
+    parts = [p for p in path.replace("\\", "/").split("/") if p]
+    return "/".join(parts[-2:]) if len(parts) > 2 else path
 
 
 def safe_int(raw: str, default: int, lo: int, hi: int) -> int:
@@ -248,18 +259,19 @@ def build_graph_map(root: str, g: dict, budget: int, mode: str = "ultra") -> str
     for e in links:
         deg[str(e.get("source", ""))] += 1
         deg[str(e.get("target", ""))] += 1
-    limit = 40 if mode in ("max", "ultra") else 20
+    limit = 28 if mode == "ultra" else (40 if mode == "max" else 20)
     lines = [f"G {os.path.basename(root)} ({len(nodes)}n/{len(links)}e/{len(comms)}c)"]
     for nid, d in deg.most_common(limit):
         n = by_id.get(nid, {})
         label = n.get("label") or nid
         src = n.get("source_file") or ""
         if mode == "ultra":
-            lines.append(f"{d}:{label}" + (f"@{src}" if src else ""))
+            loc = short_path(src) if src else ""
+            lines.append(f"{d}:{label}" + (f"@{loc}" if loc else ""))
         else:
             lines.append(f"  [{d}] {label}" + (f" ({src})" if src else ""))
     if comms:
-        lines.append("C:" + ",".join(f"{c}={cnt}" for c, cnt in comms.most_common(12)))
+        lines.append("C:" + ",".join(f"{c}={cnt}" for c, cnt in comms.most_common(8 if mode == "ultra" else 12)))
     return clamp_budget("\n".join(lines), budget)
 
 
@@ -296,9 +308,10 @@ def build_ast_map(root: str, budget: int, mode: str = "ultra") -> str:
     return clamp_budget("\n".join(lines), budget, root=root)
 
 
-def find_refs(root: str, sym: str, budget: int) -> str:
+def find_refs(root: str, sym: str, budget: int, mode: str = "ultra") -> str:
     pat = re.compile(rf"\b{re.escape(sym)}\b")
     defs, refs = [], []
+    refs_by_file = collections.defaultdict(list)
     for dp, dirs, fns in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
         for fn in sorted(fns):
@@ -313,22 +326,27 @@ def find_refs(root: str, sym: str, budget: int) -> str:
                         if not pat.search(line):
                             continue
                         sm = SYM_RE.match(line)
-                        entry = f"{rel}:{i}: {line.strip()[:110]}"
                         if sm and sm.group(1) == sym:
-                            defs.append(entry)
+                            prev = tight_line(line, 72 if mode == "ultra" else 110)
+                            defs.append(f"{rel}:{i}: {prev}")
                         elif len(refs) < 40:
-                            refs.append(entry)
+                            refs.append(f"{rel}:{i}: {tight_line(line, 72 if mode == 'ultra' else 110)}")
+                            refs_by_file[rel].append(str(i))
             except OSError:
                 continue
     out = [f"REFS {sym} (d={len(defs)},r={len(refs)})"]
     if defs:
         out.append("DEF:\n" + "\n".join(defs[:8]))
     if refs:
-        out.append("USE:\n" + "\n".join(refs[:25]))
+        if mode == "ultra":
+            grouped = [f"{r}:{','.join(lns[:10])}" for r, lns in refs_by_file.items()]
+            out.append("USE:\n" + " | ".join(grouped[:20]))
+        else:
+            out.append("USE:\n" + "\n".join(refs[:25]))
     return clamp_budget("\n".join(out), budget)
 
 
-def query_project(root: str, q: str, budget: int) -> str:
+def query_project(root: str, q: str, budget: int, mode: str = "ultra") -> str:
     ql = q.lower().strip()
     if not ql:
         return "ERROR: missing q"
@@ -344,21 +362,29 @@ def query_project(root: str, q: str, budget: int) -> str:
                 hits.append(n)
                 hit_ids.add(nid)
         if hits:
+            max_n = 14 if mode == "ultra" else 20
+            max_e = 10 if mode == "ultra" else 18
             lines = [f"Q '{q}' (g:{len(hits)})"]
-            for n in hits[:20]:
+            for n in hits[:max_n]:
                 loc = n.get("source_location") or n.get("source_file") or ""
+                loc = short_path(str(loc)) if (mode == "ultra" and loc) else loc
                 lines.append(f"N {n.get('label') or n.get('id')}" + (f"@{loc}" if loc else ""))
             edges_shown = 0
             for e in links:
                 s, t = str(e.get("source", "")), str(e.get("target", ""))
                 if s in hit_ids or t in hit_ids:
                     rel = e.get("relation") or e.get("type") or "->"
-                    lines.append(f"E {s} -{rel}-> {t}")
+                    if mode == "ultra":
+                        lines.append(f"E {short_path(s)} -{rel}-> {short_path(t)}")
+                    else:
+                        lines.append(f"E {s} -{rel}-> {t}")
                     edges_shown += 1
-                    if edges_shown >= 18:
+                    if edges_shown >= max_e:
                         break
             return clamp_budget("\n".join(lines), budget)
     out = [f"Q '{q}'"]
+    lim = 72 if mode == "ultra" else 110
+    max_hits = 20 if mode == "ultra" else 35
     count = 0
     for dp, dirs, fns in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
@@ -372,22 +398,23 @@ def query_project(root: str, q: str, budget: int) -> str:
                 with open(full, encoding="utf-8", errors="ignore") as f:
                     for i, line in enumerate(f, 1):
                         if ql in line.lower():
-                            out.append(f"{rel}:{i}: {line.strip()[:110]}")
+                            out.append(f"{rel}:{i}: {tight_line(line, lim)}")
                             count += 1
-                            if count >= 35:
+                            if count >= max_hits:
                                 return clamp_budget("\n".join(out), budget)
             except OSError:
                 continue
     return clamp_budget("\n".join(out), budget)
 
 
-def def_snippets(root: str, q: str, limit: int = 3) -> list:
+def def_snippets(root: str, q: str, limit: int = 3, idx: dict = None) -> list:
     ql = q.lower().strip()
     if not ql:
         return []
     snips = []
     file_lines = {}
-    idx = build_repo_index(root)
+    if idx is None:
+        idx = build_repo_index(root)
     for rel in idx["ranked"]:
         for name, lineno in idx["files"][rel]["syms"]:
             if ql in name.lower():
@@ -400,8 +427,16 @@ def def_snippets(root: str, q: str, limit: int = 3) -> list:
                 lines = file_lines[rel]
                 if not lines:
                     continue
-                chunk = [f"{ln}:{lines[ln-1].rstrip()}" for ln in range(lineno, min(len(lines) + 1, lineno + 4))]
-                snips.append(f"SNIP {rel}:{lineno}\n" + "\n".join(chunk))
+                chunk = []
+                for ln in range(lineno, min(len(lines) + 1, lineno + 6)):
+                    raw = lines[ln - 1].strip()
+                    if not raw or raw.startswith(("#", "//")):
+                        continue
+                    chunk.append(f"{ln}:{tight_line(raw, 84)}")
+                    if len(chunk) >= 3:
+                        break
+                if chunk:
+                    snips.append(f"S {rel}:{lineno}\n" + "\n".join(chunk))
                 if len(snips) >= limit:
                     return snips
     return snips
@@ -410,22 +445,31 @@ def def_snippets(root: str, q: str, limit: int = 3) -> list:
 def build_context_bundle(root: str, q: str, budget: int, mode: str = "ultra") -> str:
     parts = []
     g = load_graph(root)
-    map_budget = (budget * 45) // 100 if q else budget
-    parts.append(build_graph_map(root, g, map_budget, mode) if g else build_ast_map(root, map_budget, mode))
-    if q:
-        parts.append(query_project(root, q, (budget * 30) // 100))
-        snips = def_snippets(root, q, limit=3)
-        if snips:
-            parts.append("\n".join(snips))
-        idx = build_repo_index(root)
-        ql = q.lower()
-        neighbors = set()
-        for rel, info in idx["files"].items():
-            if ql in rel.lower() or any(ql in s[0].lower() for s in info["syms"]):
-                neighbors.update(info["edges_in"])
-                neighbors.update(info["edges_out"])
-        if neighbors:
-            parts.append("NB:" + ",".join(sorted(neighbors)[:15]))
+    if not q:
+        body = build_graph_map(root, g, budget, mode) if g else build_ast_map(root, budget, mode)
+        return clamp_budget(body, budget, root=root, q=q)
+    # Priority-budgeted ultra bundle: q & snippets never get discarded by clamp_budget
+    q_budget = max(120, (budget * 40) // 100)
+    snip_budget = max(80, (budget * 25) // 100)
+    map_budget = max(100, (budget * 25) // 100)
+    idx = build_repo_index(root)
+    q_txt = query_project(root, q, q_budget, mode)
+    parts.append(q_txt)
+    snips = def_snippets(root, q, limit=3, idx=idx)
+    if snips:
+        snips_txt = clamp_budget("\n".join(snips), snip_budget)
+        parts.append(snips_txt)
+    map_txt = build_graph_map(root, g, map_budget, mode) if g else build_ast_map(root, map_budget, mode)
+    parts.append(map_txt)
+    ql = q.lower()
+    neighbors = set()
+    for rel, info in idx["files"].items():
+        if ql in rel.lower() or any(ql in s[0].lower() for s in info["syms"]):
+            neighbors.update(info["edges_in"])
+            neighbors.update(info["edges_out"])
+    if neighbors:
+        nb_cap = max(60, (budget * 10) // 100)
+        parts.append(clamp_budget("NB:" + ",".join(sorted(neighbors)[:12]), nb_cap))
     return clamp_budget("\n\n".join(parts), budget, root=root, q=q)
 
 
@@ -505,7 +549,7 @@ def render_ui_html(root: str) -> str:
     esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     mode_lbl = f"graphify ({len(g.get('nodes',[]))}n/{len(g.get('links',g.get('edges',[])))}e)" if g else f"AST + {'PageRank' if HAS_NX else 'deg'} ({len(files)}f/{len(net_edges)}e)"
     return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<title>Code Map API v2.1 — {esc(os.path.basename(root))}</title>
+<title>Code Map API v2.2 — {esc(os.path.basename(root))}</title>
 <style>
 body{{background:#0d1117;color:#e6edf3;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0;padding:18px}}
 h1{{font-size:16px;margin:0 0 10px;color:#58a6ff}}
@@ -656,7 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(
                 200,
                 json.dumps({
-                    "ok": True, "version": "2.1", "port": PORT,
+                    "ok": True, "version": "2.2", "port": PORT,
                     "pagerank": HAS_NX, "uptime_s": round(time.time() - START_TS, 1),
                     "calls_since_compact": calls, "compact_every": COMPACT_EVERY,
                     "cache_entries": c_entries, "cached_roots": roots,
@@ -684,16 +728,18 @@ class Handler(BaseHTTPRequestHandler):
             root = os.path.abspath(qs.get("root", ["."])[0])
             sym = qs.get("sym", [""])[0].strip()
             budget = safe_int(qs.get("budget", ["600"])[0], 600, 80, 8000)
+            mode = qs.get("mode", ["ultra"])[0]
             if not os.path.isdir(root) or not sym:
                 return self.send_text(400, "ERROR: need root and sym")
-            return self.send_text(200, maybe_remind_compact(find_refs(root, sym, budget)))
+            return self.send_text(200, maybe_remind_compact(find_refs(root, sym, budget, mode)))
         if p == "/query":
             root = os.path.abspath(qs.get("root", ["."])[0])
             q = qs.get("q", [""])[0]
             budget = safe_int(qs.get("budget", ["500"])[0], 500, 80, 8000)
+            mode = qs.get("mode", ["ultra"])[0]
             if not os.path.isdir(root):
                 return self.send_text(404, f"ERROR: root not found: {root}")
-            return self.send_text(200, maybe_remind_compact(query_project(root, q, budget)))
+            return self.send_text(200, maybe_remind_compact(query_project(root, q, budget, mode)))
         if p == "/compact":
             with COUNT_LOCK:
                 CALL_COUNT = 0
@@ -730,5 +776,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"codemap-api v2.1 listening on http://{HOST}:{PORT} (pagerank={HAS_NX})", flush=True)
+    print(f"codemap-api v2.2 listening on http://{HOST}:{PORT} (pagerank={HAS_NX})", flush=True)
     srv.serve_forever()
